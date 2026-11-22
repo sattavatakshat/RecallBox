@@ -121,13 +121,13 @@ async def list_for_source(memory_id: UUID, request: Request, who=Depends(princip
     """Lookup only; never creates a list or changes the source."""
     owner = who[0]
     async with owned(request.app.state.pool, owner, readonly=True) as conn:
-        source = await conn.fetchval('''SELECT id FROM memories
-            WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL''', memory_id, owner)
-        if source is None:
+        row = await conn.fetchrow('''SELECT s.*, m.title AS source_title, m.source_url
+            FROM memories m LEFT JOIN shopping_lists s
+              ON s.source_memory_id=m.id AND s.owner_id=m.owner_id AND s.deleted_at IS NULL
+            WHERE m.id=$1 AND m.owner_id=$2 AND m.deleted_at IS NULL''', memory_id, owner)
+        if row is None:
             raise Problem(404, 'memory_not_found')
-        list_id = await conn.fetchval('''SELECT id FROM shopping_lists
-            WHERE owner_id=$1 AND source_memory_id=$2 AND deleted_at IS NULL''', owner, memory_id)
-        return {'item': decoded(await find(conn, owner, list_id)) if list_id else None}
+        return {'item': decoded(row) if row['id'] else None}
 
 
 @router.post('/memories/{memory_id}/shopping-list', status_code=201)

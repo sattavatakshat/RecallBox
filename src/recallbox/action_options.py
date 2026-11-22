@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from .auth import principal
 from .db import owned
 from .problems import Problem
+from .topics import suggest_topic
 
 router = APIRouter(prefix='/v1')
 
@@ -55,17 +56,22 @@ def eligible_actions(row) -> list[dict]:
             'reason':'Recognizable ingredient lines in accessible recipe text.',
             'evidence_lines':lines,
         }] if lines else []
+    # Stored suggestions may come from the title. For actions without ingredient
+    # lines, require the existing classifier to support the topic from text alone.
+    if topic not in ('Travel', 'Learning'):
+        return []
+    text_topic, text_reason = suggest_topic('', content)
+    if text_topic != topic or not text_reason:
+        return []
     if topic == 'Travel':
         return [{
             'kind':'trip','label':'Start a trip shortlist',
-            'reason':reason,'evidence_lines':[],
+            'reason':text_reason,'evidence_lines':[],
         }]
-    if topic == 'Learning':
-        return [{
-            'kind':'learning','label':'Add to learning queue',
-            'reason':reason,'evidence_lines':[],
-        }]
-    return []
+    return [{
+        'kind':'learning','label':'Add to learning queue',
+        'reason':text_reason,'evidence_lines':[],
+    }]
 
 
 @router.get('/memories/{memory_id}/action-options')

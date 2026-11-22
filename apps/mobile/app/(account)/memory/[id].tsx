@@ -90,7 +90,10 @@ function MemoryReader() {
       // A request may have started before the user began editing.
       if (background && draftGuard.current) return;
       setBase(note); setTitle(note.title); setContent(note.content); setCollection(note.collection); setUnavailable(false);
-    } catch (cause) { if (!background || !base) failed(cause); }
+      return note;
+    } catch (cause) {
+      if (!background || !base || (cause instanceof ApiError && [404, 410].includes(cause.status))) failed(cause);
+    }
     finally { opening.current = false; setLoading(false); if (!background) setBusy(false); }
   }
   useFocusEffect(useCallback(() => { void load(true); }, [id, store.get]));
@@ -104,11 +107,11 @@ function MemoryReader() {
     return () => {active=false;};
   }, [base?.id,base?.kind,base?.original_available,imageAttempt]);
   useEffect(() => {
-    if (!base || !['queued','processing'].includes(base.processing_state) || dirty || editing) return;
+    if (!base || !['queued','processing'].includes(base.processing_state) || dirty || editing || unavailable) return;
     // Quiet polling must not disable a reader's controls or flash a loader.
     const timer = setInterval(() => void load(true), 4000);
     return () => clearInterval(timer);
-  }, [base?.processing_state, dirty, editing, id]);
+  }, [base?.processing_state, dirty, editing, id, unavailable]);
   async function original() {
     if(!base || busy) return;
     if (base.original_available === false) {setError('The saved original file is unavailable.'); return;}
@@ -193,7 +196,15 @@ function MemoryReader() {
       setError('Could not open the original link on this device.');
     }
   }
-  const remote = store.items.find(note => note.id === id);
+  const remote = store.peek(id);
+  const remoteVersion = remote?.version;
+  const deleted = remote === null;
+  const baseVersion = base?.version;
+  useEffect(() => {
+    if (deleted) setUnavailable(true);
+    else if (!unavailable && !draftGuard.current && remoteVersion !== undefined &&
+      baseVersion !== undefined && remoteVersion > baseVersion) void load(true);
+  }, [deleted, remoteVersion, baseVersion, unavailable, dirty, editing, busy, contextBusy]);
   const hasSource = Boolean(base && (base.source_url || ((base.kind === 'link' || base.kind === 'url') && base.content)));
   const isPending = base?.processing_state === 'queued' || base?.processing_state === 'processing';
   const isLink = base?.kind === 'url' || base?.kind === 'link';
@@ -343,8 +354,10 @@ function MemoryReader() {
         <Notice>This memory changed on another device. Your draft remains here.</Notice>
         <TextAction label="Compare with latest" disabled={busy || contextBusy} onPress={() => void compare()}/>
       </>}
-      <ContextualActionCard memory={base} disabled={busy || contextBusy || dirty || editing || unavailable || Boolean(conflict)}
-        onBusyChange={setContextBusy} onRefreshMemory={() => void load(true)}/>
+      <ContextualActionCard memory={base} unavailable={unavailable || deleted} disabled={busy || contextBusy || dirty || editing || Boolean(conflict)}
+        onBusyChange={setContextBusy} onRefreshMemory={async () => {
+          if (!draftGuard.current) return load();
+        }}/>
       {unavailable && <Notice>This memory is unavailable. Your draft has not been discarded.</Notice>}
       <Modal visible={showMoreActions} transparent animationType={reducedMotion ? 'none' : 'slide'} onRequestClose={() => setShowMoreActions(false)}>
         <View style={{flex:1,justifyContent:'flex-end',backgroundColor:p.scrim}}>

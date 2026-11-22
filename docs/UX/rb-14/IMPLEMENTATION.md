@@ -2,7 +2,7 @@
 
 ## Existing implementation audit
 
-The existing authenticated action-options endpoint already gates specialized actions using persisted readable text, `processing_state == ready`, suggested classification and a classification reason. Manual topic overrides, titles, filenames and inaccessible URLs do not unlock actions. Food additionally requires actual recognized ingredient lines (maximum 24 lines, each at most 200 characters); Travel and Learning currently return classification reasons without source quotations. These gates are unchanged.
+The authenticated action-options endpoint checks for persisted readable text, `processing_state == ready`, a suggested classification and a classification reason. Food requires recognized ingredient lines (maximum 24 lines, each at most 200 characters). Travel and Learning also require matching signals in saved text from the existing topic classifier. This closes a gap where a title-based classification and unrelated readable text could unlock either action. Manual topic overrides, filenames and inaccessible URLs cannot unlock actions. Travel and Learning return the saved-text classification explanation and currently supply no direct quotations.
 
 RB-09 already fetched eligibility but offered a link to a separate Next Steps page. That page offered specialized creation, generic reminders and collections. Shopping POST immediately persisted extracted ingredients; the existing Shopping List page allowed editing afterward. Shopping and trips already had a unique active record per owner/source; learning also reused the source-linked queue entry. The shared `writing()` transaction locks the authenticated user's row and validates its session, serializing same-account creates. All these capabilities were reused.
 
@@ -20,7 +20,7 @@ Only one returned specialized action is rendered. The documented priority for a 
 
 ## Eligibility and evidence
 
-Eligibility loads without blocking the reader, with a context key comprising memory ID, version, processing state and update timestamp. Unchanged renders/focus do not refetch eligibility. Relevant saved-source/enrichment changes recheck it. Requests are guarded against stale contexts/unmounted components; account and memory keys isolate evidence and local drafts. A source-version mismatch requires refreshing the displayed memory. Failures remain retryable.
+Eligibility loads without blocking the reader, with a context key comprising memory ID, version, processing state and update timestamp. Unchanged renders and focus events reuse the eligibility result. The reader refreshes a newer source version detected by sync when local edits and writes permit, then checks eligibility again. Requests are guarded against stale contexts and unmounted components. Account and memory keys isolate evidence and local drafts. A source-version mismatch withholds the card until the reader refreshes the displayed memory. Failures remain retryable.
 
 Why this action lazily renders the actual API `reason` under Eligibility explanation. Returned evidence is separately labeled Saved source lines and is selectable/readable, bounded to the existing 24-line contract. No direct quotation section is invented for travel/learning when their evidence arrays are empty. The API `kind`, not UI heuristics, determines the action; `label` remains in the compatible contract while approved RB-14 CTA copy is mapped by supported kind.
 
@@ -37,13 +37,13 @@ The shared modal sheet uses keyboard avoidance, safe insets, a scrollable editor
 ## Backend contract and creation safety
 
 - Action-options GET adds an optional-compatible `source_version` response field. Existing `items/kind/label/reason/evidence_lines` remain unchanged.
-- `GET /v1/memories/{memory_id}/shopping-list` is new and read-only. It validates the owned, nondeleted source and returns `{item: list | null}`. It never creates a record.
+- `GET /v1/memories/{memory_id}/shopping-list` checks the owned, nondeleted source and its active list in one read-only query. It returns `{item: list | null}`.
 - Existing shopping POST accepts an optional confirmed-draft body: `{expected_source_version, title, items}`. The body is optional to preserve older clients; the new UI always supplies it at Create list.
 - Within the existing authenticated write transaction, the source is owner checked and locked, an active existing list is returned without overwriting it, and a new draft must match the current source version and unchanged eligibility gate.
 - Every claimed source quote must be one of the current server-extracted ingredient lines. Manual items cannot claim source evidence. Edited text is retained separately from the verified quote. New drafts require 1–60 unique-ID items, 1–200-character meaningful item text, a nonblank title of at most 160 characters, valid UUIDs/provenance, and a bounded serialized payload consistent with the existing JSONB limit.
 - No schema migration is necessary. Existing source-linked unique indexes and per-owner serialized writes prevent duplicate active lists, including concurrent confirmations.
 
-Before every creation/retry, the UI checks for a saved list. After an uncertain POST, it checks again and navigates only if a real list is confirmed. Otherwise the submitted draft remains; if reconciliation also fails, edits freeze until a check/retry or explicit cancellation, and leaving explains that the list may already exist. A retry cannot overwrite an existing list with a new draft. Source-version conflicts preserve the draft and require explicit review; loading updated source ingredients requires confirmation before replacing source-derived items/edits, retaining the requested title and user-added ingredients.
+Before every creation or retry, the UI checks for a saved list. After an uncertain POST, it checks again and navigates only once a list is confirmed. A lookup can finish before the write commits, so the submitted draft stays intact even when the first lookup succeeds with no list. The user can retry the same submission or explicitly discard the local draft. A retry cannot overwrite a saved list. Source-version conflicts preserve the draft and require explicit review. The user must confirm before replacing source-derived items and edits with updated ingredients. The draft keeps the requested title and user-added ingredients.
 
 ## Travel, learning and existing functionality
 
@@ -53,7 +53,7 @@ Eligible learning uses the existing source-linked create/reuse endpoint and navi
 
 Synchronous locks and navigation guards prevent competing action submissions. A navigation latch prevents duplicate destination pushes until the user returns. Star, Organize, More, edit title/content, archive/restore, delete confirmation, source details, file sharing, processing retry, original access and unsaved/version-conflict protection remain in RB-09. Actions disable while the memory has an unsaved edit or another relevant operation is in progress. Reminders remain under More, with their existing in-app-only delivery limitations unchanged.
 
-Legacy `/next-steps?memoryId=...` entry points dismiss back to the matching memory context or replace with it if necessary; missing context returns to Library. There are no remaining normal links to Next Steps and no creation on the compatibility route. Shopping and trip Back return to the existing Memory Detail instance, preserving the reader's navigation/scroll context, with safe deep-link fallbacks.
+Legacy `/next-steps?memoryId=...` entry points return to the preceding reader when its memory ID matches, or replace the legacy screen with the requested reader. Missing context returns to Library. Shopping and trip Back return to the existing reader when it is on the stack, preserving its navigation and scroll context, with a deep-link fallback for standalone opens.
 
 ## Files changed
 
@@ -103,14 +103,14 @@ Application ID: `app.recallbox.mobile`. With the authorized physical phone conne
 11. Review ingredients and title, then tap Create list once/rapidly twice; verify one acknowledged persisted list with the intended values.
 12. In the existing Shopping List screen, verify edited/source/manual provenance, checkbox/edit/save behavior and source access.
 13. Return to Memory Detail; verify Open shopping list, a nonmutating lookup, the same list ID and no duplicate creation.
-14. Open an eligible travel memory, inspect the genuine reason, start the shortlist and verify the actual source-linked trip opens. Repeat/retry and verify the existing trip is reused.
-15. Open an eligible learning memory, add it to the queue and verify the existing learning experience; repeated taps/retries must not duplicate the entry.
+14. Open an eligible travel memory with itinerary and day-by-day signals in the saved text. Check the reason, start the shortlist and verify it opens and is reused on retry. Repeat with a travel title and unrelated saved text and verify the action is absent.
+15. Open an eligible learning memory with tutorial and example-code signals in the saved text, add it to the queue and verify it appears once after repeated taps or retries. Repeat with a tutorial title and unrelated saved text and verify the action is absent.
 16. Open a link-only/inaccessible Instagram save; verify no claimed transcript, ingredients or destinations and keep Open original prominent.
 17. Open an enrichment-pending save; verify the original remains accessible and no unsupported card appears. When actual enrichment completes, verify eligibility refreshes.
 18. Open a memory with no eligible action and a recipe without recognized ingredients; confirm there is no empty specialized-action section.
 19. Fail the eligibility request using a local proxy or networking interruption; verify a small Retry message and a usable reader, not a false no-action conclusion.
 20. Fail a Create list request before commit; verify the ingredient/title draft remains and retry can continue safely.
-21. Drop the successful POST response or disconnect immediately after submission; restore connection and retry. Verify read-only reconciliation, one existing list and no false success. If the lookup also fails, verify the unknown-status message, frozen submitted draft and explicit leave confirmation.
+21. Drop the successful POST response or disconnect immediately after submission, then reconnect and retry. Verify read-only reconciliation and one confirmed list. If the lookup returns no list while creation is still pending, or if the lookup fails, verify the submitted draft stays frozen for retry and leaving requires confirmation.
 22. More → Set a reminder; verify the existing reminder flow and its in-app-only notification wording.
 23. Star/unstar, Organize and Add to collection; verify existing memberships and persistence, including return from RB-13 to the same reader.
 24. Open original for links, expand/share an actual image, open/share a PDF and use Source details; verify RB-10 behavior remains.

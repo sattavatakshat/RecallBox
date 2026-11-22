@@ -1,5 +1,5 @@
-import {useEffect, useRef, useState, type ComponentRef} from 'react';
-import {AccessibilityInfo, Alert, findNodeHandle, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View} from 'react-native';
+import {useLayoutEffect, useRef, useState, type ComponentRef} from 'react';
+import {AccessibilityInfo, Alert, findNodeHandle, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {usePreventRemove} from 'expo-router';
 import * as Crypto from 'expo-crypto';
@@ -25,7 +25,7 @@ export function ShoppingDraftPreview({memoryId, sourceVersion, lines, onClose, o
   const [conflict, setConflict] = useState(false), [error, setError] = useState('');
   const lock = useRef(false), alive = useRef(true);
   const heading = useRef<ComponentRef<typeof View>>(null);
-  useEffect(() => {alive.current = true; return () => {alive.current = false;};}, []);
+  useLayoutEffect(() => {alive.current = true; return () => {alive.current = false;};}, []);
   // The enclosing account/memory-keyed component scopes every draft to its source.
   const release = usePreventRemove(busy, () => {setError('Please wait for creation to finish.');});
   function close() {
@@ -42,12 +42,14 @@ export function ShoppingDraftPreview({memoryId, sourceVersion, lines, onClose, o
   }
   async function reviewSource() {
     if (lock.current) return;
+    Keyboard.dismiss();
     lock.current = true; setBusy(true); setError('');
     try {
       const latest = await auth.current(token => actionOptionsApi.forMemory(token, memoryId));
       if (!alive.current) return;
       const recipe = latest.items.find(option => option.kind === 'shopping');
-      if (!recipe?.evidence_lines.length || !latest.source_version) {
+      const latestVersion = latest.source_version;
+      if (!recipe?.evidence_lines.length || !latestVersion) {
         setError('The current source no longer has verified ingredients. Your draft is kept; you can cancel and review the memory.'); return;
       }
       const manual = items.filter(item => item.origin === 'user');
@@ -57,20 +59,22 @@ export function ShoppingDraftPreview({memoryId, sourceVersion, lines, onClose, o
       Alert.alert('Use updated source ingredients?', 'This replaces source-derived ingredients and their edits with the current verified lines. Your list name and user-added items are kept.', [
         {text: 'Keep draft', style: 'cancel'},
         {text: 'Use updated ingredients', onPress: () => {
-          setItems([...sourceItems(recipe.evidence_lines), ...manual]); setVersion(latest.source_version!); setConflict(false);
+          if (!alive.current) return;
+          setItems([...sourceItems(recipe.evidence_lines), ...manual]); setVersion(latestVersion); setConflict(false);
         }},
       ]);
-    } catch {setError('Could not review the updated source. Your draft is kept. Retry when connected.');}
-    finally {lock.current = false; setBusy(false);}
+    } catch {if (alive.current) setError('Could not review the updated source. Your draft is kept.');}
+    finally {lock.current = false; if (alive.current) setBusy(false);}
   }
+  const canCreate = Boolean(title.trim() && items.length && items.every(item => item.text.trim()) && !newItem.trim());
   async function create() {
-    if (lock.current || !title.trim() || !items.length || items.some(item => !item.text.trim()) || conflict) return;
+    if (lock.current || !canCreate || conflict) return;
+    Keyboard.dismiss();
     lock.current = true; setBusy(true); setError('');
     try {
       const existing = await auth.current(token => shoppingApi.forSource(token, memoryId));
       if (!alive.current) return;
       if (existing.item) {release(); onCreated(existing.item); return;}
-      setUncertain(false);
       try {
         const saved = await auth.current(token => shoppingApi.create(token, memoryId, {
           expected_source_version: version, title: title.trim(), items,
@@ -79,24 +83,30 @@ export function ShoppingDraftPreview({memoryId, sourceVersion, lines, onClose, o
         release(); onCreated(saved);
       } catch (cause) {
         if (!alive.current) return;
-        if (cause instanceof ApiError && cause.code === 'shopping_source_version_conflict') {
-          setConflict(true); setError('The source changed after this draft opened. Your edits are kept. Review updated ingredients before creating.'); return;
+        if (cause instanceof ApiError && ['shopping_source_version_conflict', 'insufficient_recipe_evidence', 'unverified_ingredient'].includes(cause.code)) {
+          setUncertain(false); setConflict(true);
+          setError('Review the current source ingredients before creating. Your draft is kept.');
+          return;
         }
-        if (cause instanceof ApiError && cause.status < 500) {
-          setError(cause.code === 'insufficient_recipe_evidence' ? 'The source no longer has verified recipe ingredients. Your draft is kept.' :
-            'The draft was rejected. Check the ingredients and source, then retry. Your edits are kept.'); return;
+        if (cause instanceof ApiError && cause.status < 500 && cause.status !== 408) {
+          setUncertain(false);
+          setError('The draft was rejected. Check the list name and ingredients. Your draft is kept.');
+          return;
         }
+        // A lookup can finish before an in-flight POST commits. Retain the same
+        // submitted draft until the server confirms a result or rejects it.
+        setUncertain(true);
         try {
           const checked = await auth.current(token => shoppingApi.forSource(token, memoryId));
           if (!alive.current) return;
           if (checked.item) {release(); onCreated(checked.item); return;}
-          setError('Creation was not confirmed. Your draft is kept. Retry checks for a saved list before creating.');
+          setError('Creation is unconfirmed. Retry checks for a saved list first.');
         } catch {
-          setUncertain(true); setError('Creation status is unknown. Your submitted draft is kept. Retry checks for an existing list before sending it again.');
+          if (alive.current) setError('Could not check creation status. Retry checks for a saved list first.');
         }
       }
-    } catch {setError('Could not check for an existing list. Your draft is kept. Reconnect and retry.');}
-    finally {lock.current = false; setBusy(false);}
+    } catch {if (alive.current) setError('Could not check for an existing list. Your draft is kept.');}
+    finally {lock.current = false; if (alive.current) setBusy(false);}
   }
   const disabled = busy || uncertain;
   return <Modal visible transparent animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={close}
@@ -118,13 +128,12 @@ export function ShoppingDraftPreview({memoryId, sourceVersion, lines, onClose, o
           <Input label="Add your own ingredient" value={newItem} onChangeText={setNewItem} maxLength={200} editable={!disabled}/>
           <Button label="Add ingredient" variant="secondary" disabled={disabled || !newItem.trim() || items.length >= 60} onPress={add}/>
           <Type variant="caption" muted>{items.length} of 60 ingredients. Source quotations are kept separately from your edits.</Type>
-          {!!error && <Notice kind="error">{error}</Notice>}
-          {conflict && <Button label="Review updated source" variant="secondary" busy={busy} onPress={() => void reviewSource()}/>}
         </ScrollView>
         <View style={{padding: tokens.space.medium, paddingBottom: insets.bottom + tokens.space.medium, gap: tokens.space.small, borderTopWidth: tokens.geometry.divider, borderColor: p.line}}>
-          <Button label={uncertain ? 'Check and retry creation' : 'Create list'} busy={busy}
-            disabled={!title.trim() || !items.length || items.some(item => !item.text.trim()) || conflict || Boolean(newItem.trim())}
-            onPress={() => void create()}/>
+          {!!error && <Notice kind="error">{error}</Notice>}
+          {conflict ? <Button label="Review updated source" busy={busy} onPress={() => void reviewSource()}/>
+            : <Button label={uncertain ? 'Check and retry creation' : 'Create list'} busy={busy}
+                disabled={!canCreate} onPress={() => void create()}/>}
           {!!newItem.trim() && <Notice>Add or clear the pending ingredient before creating.</Notice>}
           <TextAction label="Cancel draft" disabled={busy} onPress={close}/>
         </View>
